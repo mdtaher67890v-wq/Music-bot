@@ -1,9 +1,14 @@
 import asyncio
 import base64
+import io
+import json
 import logging
 import os
+import re
 import shutil
 import tempfile
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import yt_dlp
@@ -116,6 +121,49 @@ def _fmt_duration(seconds) -> str:
     return f"{m}:{s:02d}"
 
 
+# ---------- .lrc (synced lyrics) via LRCLIB ----------
+
+def _clean_title(title: str) -> str:
+    t = re.sub(r"[\(\[].*?[\)\]]", " ", title)  # drop (Official Video), [HD] ...
+    t = re.sub(r"(?i)\b(official|video|audio|lyrics?|hd|4k|mv)\b", " ", t)
+    return re.sub(r"\s+", " ", t).strip(" -|")
+
+
+def _fetch_lrc(query: str) -> tuple[str, str] | None:
+    """Return (file_name, lrc_text) or None if no synced lyrics are found."""
+    url = "https://lrclib.net/api/search?q=" + urllib.parse.quote(_clean_title(query))
+    req = urllib.request.Request(url, headers={"User-Agent": "TelegramMusicBot/1.0"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        items = json.loads(resp.read().decode("utf-8"))
+
+    for it in items:
+        synced = it.get("syncedLyrics")
+        if synced:
+            track = it.get("trackName") or "lyrics"
+            artist = it.get("artistName") or ""
+            header = f"[ti:{track}]\n[ar:{artist}]\n"
+            name = re.sub(r'[\\/:*?"<>|]', "", f"{artist} - {track}".strip(" -"))[:80]
+            return f"{name}.lrc", header + synced
+    return None
+
+
+async def _send_lrc(chat, query: str):
+    status = await chat.send_message("📝 Looking for synced lyrics...")
+    try:
+        found = await asyncio.to_thread(_fetch_lrc, query)
+    except Exception:
+        log.exception("lrc fetch failed")
+        await status.edit_text("⚠️ Couldn't reach the lyrics service. Try again later.")
+        return
+    if not found:
+        await status.edit_text("😕 No synced lyrics (.lrc) found for this song.")
+        return
+    name, text = found
+    buf = io.BytesIO(text.encode("utf-8"))
+    await chat.send_document(document=buf, filename=name)
+    await status.delete()
+
+
 # ---------- Telegram handlers ----------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -124,6 +172,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Send me a song name and I'll send you the MP3.\n\n"
         "/search <name> – pick from top results\n"
         "/play <name> – send the best match instantly\n"
+        "/lrc <name> – get the synced lyrics (.lrc) file\n"
         "/help – show this message",
         parse_mode="Markdown",
     )
@@ -190,6 +239,9 @@ async def _send_song(chat, video_id: str, title: str | None):
                 performer=data["performer"],
                 duration=data["duration"],
                 filename=f"{data['title'][:60]}.mp3",
+                reply_markup=InlineKeyboardMarkup(
+                    [[InlineKeyboardButton("📝 Get .lrc lyrics", callback_data=f"lrc:{video_id}")]]
+                ),
             )
         await status.delete()
     except Exception as e:
@@ -219,16 +271,31 @@ async def play(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("No results found 😕")
         return
     r = results[0]
+    context.application.bot_data.setdefault("titles", {})[r["id"]] = r.get("title", "")
     await _send_song(update.effective_chat, r["id"], r.get("title"))
+
+
+async def lrc(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = " ".join(context.args).strip()
+    if not query:
+        await update.message.reply_text("Usage: /lrc <song name>")
+        return
+    await _send_lrc(update.effective_chat, query)
 
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
+    titles = context.application.bot_data.get("titles", {})
     if q.data and q.data.startswith("dl:"):
         vid = q.data[3:]
-        title = context.application.bot_data.get("titles", {}).get(vid)
-        await _send_song(q.message.chat, vid, title)
+        await _send_song(q.message.chat, vid, titles.get(vid))
+    elif q.data and q.data.startswith("lrc:"):
+        title = titles.get(q.data[4:])
+        if not title:
+            await q.message.chat.send_message("Search the song again, then try /lrc <name>.")
+            return
+        await _send_lrc(q.message.chat, title)
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -245,7 +312,8 @@ def main():
     app.add_handler(CommandHandler(["start", "help"], start))
     app.add_handler(CommandHandler("search", search))
     app.add_handler(CommandHandler("play", play))
-    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^dl:"))
+    app.add_handler(CommandHandler("lrc", lrc))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(dl|lrc):"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, search))
     app.add_error_handler(on_error)
 
