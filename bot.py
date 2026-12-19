@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import logging
 import os
 import shutil
@@ -25,6 +26,16 @@ MAX_DURATION = int(os.getenv("MAX_DURATION_SECONDS", "900"))  # 15 min default
 MAX_FILE_BYTES = 50 * 1024 * 1024  # Telegram bot upload limit
 RESULTS = 5
 
+# Optional YouTube cookies (helps when YouTube blocks datacenter IPs).
+# Set COOKIES_B64 to the base64 of a Netscape-format cookies.txt,
+# or COOKIES_FILE to a path of that file.
+COOKIES_PATH = None
+if os.getenv("COOKIES_B64"):
+    COOKIES_PATH = str(Path(tempfile.gettempdir()) / "yt_cookies.txt")
+    Path(COOKIES_PATH).write_bytes(base64.b64decode(os.environ["COOKIES_B64"]))
+elif os.getenv("COOKIES_FILE") and Path(os.environ["COOKIES_FILE"]).exists():
+    COOKIES_PATH = os.environ["COOKIES_FILE"]
+
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s", level=logging.INFO
 )
@@ -33,19 +44,34 @@ log = logging.getLogger("musicbot")
 
 # ---------- yt-dlp helpers (blocking, run in threads) ----------
 
+def _base_opts() -> dict:
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "retries": 3,
+        # YouTube needs a JS runtime (node) to solve its challenges
+        "js_runtimes": {"node": {}},
+        "remote_components": ["ejs:github"],
+    }
+    if COOKIES_PATH:
+        opts["cookiefile"] = COOKIES_PATH
+    return opts
+
+
 def _search(query: str, limit: int = RESULTS) -> list[dict]:
-    opts = {"quiet": True, "extract_flat": True, "skip_download": True}
+    opts = {**_base_opts(), "extract_flat": True, "skip_download": True}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
     return [e for e in (info.get("entries") or []) if e and e.get("id")]
 
 
-def _download(video_id: str, out_dir: str) -> dict:
+def _download(video_id: str, out_dir: str, title: str | None = None) -> dict:
+    """Try YouTube first; if it is blocked, fall back to SoundCloud search."""
     opts = {
-        "quiet": True,
+        **_base_opts(),
         "noplaylist": True,
         "format": "bestaudio/best",
-        "outtmpl": str(Path(out_dir) / "%(id)s.%(ext)s"),
+        "outtmpl": str(Path(out_dir) / "track.%(ext)s"),
         "postprocessors": [
             {
                 "key": "FFmpegExtractAudio",
@@ -57,17 +83,30 @@ def _download(video_id: str, out_dir: str) -> dict:
             f"duration <= {MAX_DURATION}"
         ),
     }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(
-            f"https://www.youtube.com/watch?v={video_id}", download=True
-        )
-    path = Path(out_dir) / f"{video_id}.mp3"
-    return {
-        "path": path,
-        "title": info.get("title", "Unknown"),
-        "performer": info.get("uploader") or info.get("channel") or "",
-        "duration": int(info.get("duration") or 0),
-    }
+    sources = [f"https://www.youtube.com/watch?v={video_id}"]
+    if title:
+        sources.append(f"scsearch1:{title}")
+
+    last_err: Exception | None = None
+    for src in sources:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(src, download=True)
+            if info and info.get("entries"):
+                info = info["entries"][0]
+            path = Path(out_dir) / "track.mp3"
+            if info and path.exists():
+                return {
+                    "path": path,
+                    "title": info.get("title") or title or "Unknown",
+                    "performer": info.get("uploader") or info.get("channel") or "",
+                    "duration": int(info.get("duration") or 0),
+                }
+        except Exception as e:
+            last_err = e
+            log.warning("source failed (%s): %s", src.split(":")[0], e)
+
+    raise last_err or RuntimeError("No downloadable source found")
 
 
 def _fmt_duration(seconds) -> str:
@@ -82,9 +121,9 @@ def _fmt_duration(seconds) -> str:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🎵 *Music Bot*\n\n"
-        "Send me a song name and I'll find it for you.\n\n"
+        "Send me a song name and I'll send you the MP3.\n\n"
         "/search <name> – pick from top results\n"
-        "/play <name> – download the best match instantly\n"
+        "/play <name> – send the best match instantly\n"
         "/help – show this message",
         parse_mode="Markdown",
     )
@@ -109,6 +148,13 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("No results found 😕")
         return
 
+    titles = context.application.bot_data.setdefault("titles", {})
+    for r in results:
+        titles[r["id"]] = r.get("title", "")
+    if len(titles) > 500:  # keep memory small
+        for k in list(titles)[:250]:
+            titles.pop(k, None)
+
     keyboard = [
         [
             InlineKeyboardButton(
@@ -125,19 +171,14 @@ async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def _send_song(chat, video_id: str):
-    status = await chat.send_message("⏳ Downloading...")
+async def _send_song(chat, video_id: str, title: str | None):
+    status = await chat.send_message("⏳ Getting your song...")
     tmp = tempfile.mkdtemp(prefix="musicbot_")
     try:
         await chat.send_action(ChatAction.UPLOAD_VOICE)
-        data = await asyncio.to_thread(_download, video_id, tmp)
+        data = await asyncio.to_thread(_download, video_id, tmp, title)
         path: Path = data["path"]
 
-        if not path.exists():
-            await status.edit_text(
-                f"❌ Couldn't download (maybe longer than {MAX_DURATION // 60} min)."
-            )
-            return
         if path.stat().st_size > MAX_FILE_BYTES:
             await status.edit_text("❌ File is larger than Telegram's 50 MB bot limit.")
             return
@@ -151,9 +192,14 @@ async def _send_song(chat, video_id: str):
                 filename=f"{data['title'][:60]}.mp3",
             )
         await status.delete()
-    except Exception:
+    except Exception as e:
         log.exception("download failed")
-        await status.edit_text("❌ Something went wrong while downloading.")
+        msg = str(e).replace("ERROR: ", "").strip()
+        reason = msg.splitlines()[0][:200] if msg else type(e).__name__
+        hint = ""
+        if "Sign in to confirm" in msg or "not a bot" in msg:
+            hint = "\n\nYouTube is blocking this server. The owner needs to add cookies (see README)."
+        await status.edit_text(f"❌ Couldn't get this song:\n{reason}{hint}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -172,14 +218,17 @@ async def play(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not results:
         await update.message.reply_text("No results found 😕")
         return
-    await _send_song(update.effective_chat, results[0]["id"])
+    r = results[0]
+    await _send_song(update.effective_chat, r["id"], r.get("title"))
 
 
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
     if q.data and q.data.startswith("dl:"):
-        await _send_song(q.message.chat, q.data[3:])
+        vid = q.data[3:]
+        title = context.application.bot_data.get("titles", {}).get(vid)
+        await _send_song(q.message.chat, vid, title)
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
