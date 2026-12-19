@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import urllib.parse
@@ -30,6 +31,13 @@ TOKEN = os.getenv("BOT_TOKEN")
 MAX_DURATION = int(os.getenv("MAX_DURATION_SECONDS", "900"))  # 15 min default
 MAX_FILE_BYTES = 50 * 1024 * 1024  # Telegram bot upload limit
 RESULTS = 5
+
+# ---- File-store settings ----
+# STORAGE_CHAT_ID: a private channel/group the bot is admin of, used as the
+# "Telegram Cloud" backing store (files live there forever; this bot just
+# keeps a code -> message pointer). See README for setup.
+STORAGE_CHAT_ID = os.getenv("STORAGE_CHAT_ID")
+FILESTORE_DB = Path(os.getenv("FILESTORE_DB", "filestore.json"))
 
 # Optional YouTube cookies (helps when YouTube blocks datacenter IPs).
 # Set COOKIES_B64 to the base64 of a Netscape-format cookies.txt,
@@ -164,15 +172,111 @@ async def _send_lrc(chat, query: str):
     await status.delete()
 
 
+# ---------- File store (Telegram Cloud storage) ----------
+
+def _fs_load() -> dict:
+    if FILESTORE_DB.exists():
+        try:
+            return json.loads(FILESTORE_DB.read_text())
+        except Exception:
+            log.exception("filestore read failed")
+    return {}
+
+
+def _fs_save(db: dict):
+    FILESTORE_DB.write_text(json.dumps(db))
+
+
+def _fs_new_code() -> str:
+    return secrets.token_urlsafe(6).replace("-", "a").replace("_", "b")[:8]
+
+
+async def handle_incoming_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Any document/photo/video/audio/voice the user sends gets archived to
+    the storage chat, and the user gets back a public share link + code."""
+    if not STORAGE_CHAT_ID:
+        await update.message.reply_text(
+            "⚠️ File storage isn't set up yet. The bot owner needs to set "
+            "STORAGE_CHAT_ID (see README)."
+        )
+        return
+
+    msg = update.message
+    try:
+        copied = await msg.copy(chat_id=STORAGE_CHAT_ID)
+    except Exception:
+        log.exception("copy to storage chat failed")
+        await msg.reply_text(
+            "❌ Couldn't store this file. Make sure the bot is an admin of "
+            "the storage channel/group."
+        )
+        return
+
+    code = _fs_new_code()
+    db = _fs_load()
+    while code in db:  # practically never collides, but be safe
+        code = _fs_new_code()
+    db[code] = {
+        "chat_id": STORAGE_CHAT_ID,
+        "message_id": copied.message_id,
+        "from_user": update.effective_user.id if update.effective_user else None,
+        "name": (
+            msg.document.file_name if msg.document else None
+        ) or (msg.video.file_name if msg.video else None) or "file",
+    }
+    _fs_save(db)
+
+    me = await context.bot.get_me()
+    link = f"https://t.me/{me.username}?start=file_{code}"
+    await msg.reply_text(
+        "✅ *Stored!* Anyone with this link can fetch the file — no login needed.\n\n"
+        f"🔗 {link}\n"
+        f"🔑 Code: `{code}`",
+        parse_mode="Markdown",
+    )
+
+
+async def deliver_file(update: Update, context: ContextTypes.DEFAULT_TYPE, code: str):
+    db = _fs_load()
+    entry = db.get(code)
+    if not entry:
+        await update.message.reply_text("❌ No file found for that code/link.")
+        return
+    try:
+        await context.bot.copy_message(
+            chat_id=update.effective_chat.id,
+            from_chat_id=entry["chat_id"],
+            message_id=entry["message_id"],
+        )
+    except Exception:
+        log.exception("deliver_file failed")
+        await update.message.reply_text(
+            "❌ Couldn't fetch that file. It may have been deleted from storage."
+        )
+
+
+async def getfile(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: /getfile <code>")
+        return
+    await deliver_file(update, context, context.args[0].strip())
+
+
 # ---------- Telegram handlers ----------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.args and context.args[0].startswith("file_"):
+        await deliver_file(update, context, context.args[0][len("file_"):])
+        return
     await update.message.reply_text(
-        "🎵 *Music Bot*\n\n"
-        "Send me a song name and I'll send you the MP3.\n\n"
+        "🎵 *Music Bot* + 📂 *File Store*\n\n"
+        "Send me a song name and I'll send you the MP3.\n"
+        "Send me any file (document/photo/video/audio) and I'll store it on "
+        "Telegram and give you a public share link.\n\n"
         "/search <name> – pick from top results\n"
         "/play <name> – send the best match instantly\n"
         "/lrc <name> – get the synced lyrics (.lrc) file\n"
+        "/getfile <code> – fetch a stored file by its code\n"
         "/help – show this message",
         parse_mode="Markdown",
     )
@@ -313,7 +417,18 @@ def main():
     app.add_handler(CommandHandler("search", search))
     app.add_handler(CommandHandler("play", play))
     app.add_handler(CommandHandler("lrc", lrc))
+    app.add_handler(CommandHandler("getfile", getfile))
     app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(dl|lrc):"))
+    app.add_handler(
+        MessageHandler(
+            filters.Document.ALL
+            | filters.PHOTO
+            | filters.VIDEO
+            | filters.AUDIO
+            | filters.VOICE,
+            handle_incoming_file,
+        )
+    )
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, search))
     app.add_error_handler(on_error)
 
