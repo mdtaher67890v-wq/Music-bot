@@ -194,46 +194,52 @@ def _fs_new_code() -> str:
 async def handle_incoming_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Any document/photo/video/audio/voice the user sends gets archived to
     the storage chat, and the user gets back a public share link + code."""
+    msg = update.message
+    status = await msg.reply_text("⏳ Storing your file...")
+
     if not STORAGE_CHAT_ID:
-        await update.message.reply_text(
+        await status.edit_text(
             "⚠️ File storage isn't set up yet. The bot owner needs to set "
             "STORAGE_CHAT_ID (see README)."
         )
         return
 
-    msg = update.message
     try:
         copied = await msg.copy(chat_id=STORAGE_CHAT_ID)
-    except Exception:
-        log.exception("copy to storage chat failed")
-        await msg.reply_text(
-            "❌ Couldn't store this file. Make sure the bot is an admin of "
-            "the storage channel/group."
-        )
-        return
 
-    code = _fs_new_code()
-    db = _fs_load()
-    while code in db:  # practically never collides, but be safe
         code = _fs_new_code()
-    db[code] = {
-        "chat_id": STORAGE_CHAT_ID,
-        "message_id": copied.message_id,
-        "from_user": update.effective_user.id if update.effective_user else None,
-        "name": (
-            msg.document.file_name if msg.document else None
-        ) or (msg.video.file_name if msg.video else None) or "file",
-    }
-    _fs_save(db)
+        db = _fs_load()
+        while code in db:  # practically never collides, but be safe
+            code = _fs_new_code()
+        db[code] = {
+            "chat_id": STORAGE_CHAT_ID,
+            "message_id": copied.message_id,
+            "from_user": update.effective_user.id if update.effective_user else None,
+            "name": (
+                msg.document.file_name if msg.document else None
+            ) or (msg.video.file_name if msg.video else None) or "file",
+        }
+        _fs_save(db)
 
-    me = await context.bot.get_me()
-    link = f"https://t.me/{me.username}?start=file_{code}"
-    await msg.reply_text(
-        "✅ *Stored!* Anyone with this link can fetch the file — no login needed.\n\n"
-        f"🔗 {link}\n"
-        f"🔑 Code: `{code}`",
-        parse_mode="Markdown",
-    )
+        bot_username = context.bot_data.get("username")
+        if not bot_username:
+            me = await context.bot.get_me()
+            bot_username = me.username
+            context.bot_data["username"] = bot_username
+        link = f"https://t.me/{bot_username}?start=file_{code}"
+
+        await status.edit_text(
+            "✅ Stored! Anyone with this link can fetch the file — no login needed.\n\n"
+            f"🔗 {link}\n"
+            f"🔑 Code: {code}"
+        )
+    except Exception as e:
+        log.exception("file store failed")
+        reason = str(e).splitlines()[0][:200] if str(e) else type(e).__name__
+        hint = ""
+        if "chat not found" in reason.lower() or "not enough rights" in reason.lower():
+            hint = "\n\nCheck that STORAGE_CHAT_ID is correct and the bot is an admin there."
+        await status.edit_text(f"❌ Couldn't store this file:\n{reason}{hint}")
 
 
 async def deliver_file(update: Update, context: ContextTypes.DEFAULT_TYPE, code: str):
