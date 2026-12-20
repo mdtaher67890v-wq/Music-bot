@@ -268,6 +268,14 @@ async def getfile(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await deliver_file(update, context, context.args[0].strip())
 
 
+async def upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "📎 Ready when you are — tap the paperclip icon below and send me the "
+        "file (document, photo, video, audio, or voice note).\n\n"
+        "As soon as it arrives I'll store it and send you back a link + code."
+    )
+
+
 # ---------- Telegram handlers ----------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -282,6 +290,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/search <name> – pick from top results\n"
         "/play <name> – send the best match instantly\n"
         "/lrc <name> – get the synced lyrics (.lrc) file\n"
+        "/upload – get clear steps to store a file\n"
         "/getfile <code> – fetch a stored file by its code\n"
         "/help – show this message",
         parse_mode="Markdown",
@@ -424,6 +433,7 @@ def main():
     app.add_handler(CommandHandler("play", play))
     app.add_handler(CommandHandler("lrc", lrc))
     app.add_handler(CommandHandler("getfile", getfile))
+    app.add_handler(CommandHandler("upload", upload))
     app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(dl|lrc):"))
     app.add_handler(
         MessageHandler(
